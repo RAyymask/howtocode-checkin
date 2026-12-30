@@ -1,0 +1,7 @@
+# Runtime state and logs (not for version control)
+state/
+logs/*
+!logs/.gitkeep
+*.log
+.DS_Store
+.checkin.lock

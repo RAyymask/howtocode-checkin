@@ -1,0 +1,135 @@
+#!/bin/zsh
+set -u
+
+export HOME="/Users/maskkray"
+export TZ="Asia/Shanghai"
+export PATH="/Users/maskkray/.nvm/versions/node/v26.15.1/bin:/Users/maskkray/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+STATE_DIR="$HOME/.howtocode"
+LOG_FILE="$STATE_DIR/checkin.log"
+STAMP_FILE="$STATE_DIR/last-checkin-date"
+LOCK_DIR="$STATE_DIR/.checkin.lock"
+
+mkdir -p "$STATE_DIR"
+
+timestamp() {
+  date '+%Y-%m-%d %H:%M:%S %Z'
+}
+
+TODAY="$(date '+%Y-%m-%d')"
+HOUR="$(date '+%H')"
+
+MODE="auto"
+EXTRA_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --force)
+      MODE="force"
+      ;;
+    --status)
+      MODE="status"
+      EXTRA_ARGS+=("$arg")
+      ;;
+    *)
+      EXTRA_ARGS+=("$arg")
+      ;;
+  esac
+done
+
+# Auto mode guards: never check in before 12:00 CST, and skip silently if already done today
+if [[ "$MODE" == "auto" ]]; then
+  if (( 10#$HOUR < 12 )); then
+    echo "[$(timestamp)] SKIP: before 12:00 CST (current hour: $HOUR)" >> "$LOG_FILE"
+    exit 0
+  fi
+  if [[ -f "$STAMP_FILE" ]] && [[ "$(cat "$STAMP_FILE" 2>/dev/null)" == "$TODAY" ]]; then
+    exit 0
+  fi
+fi
+
+# Prevent overlapping runs (e.g. RunAtLoad coinciding with StartCalendarInterval)
+if [[ "$MODE" != "status" ]]; then
+  if [[ -d "$LOCK_DIR" ]]; then
+    # Clean up stale lock older than 10 minutes
+    if [[ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +10 2>/dev/null)" ]]; then
+      rmdir "$LOCK_DIR" 2>/dev/null || true
+    fi
+  fi
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo "[$(timestamp)] SKIP: another checkin process is already running" >> "$LOG_FILE"
+    exit 0
+  fi
+  trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+fi
+
+if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
+  source "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
+fi
+
+HOWTOCODE_BIN="$(command -v howtocode 2>/dev/null || true)"
+if [[ -z "$HOWTOCODE_BIN" ]]; then
+  for candidate in "$HOME"/.nvm/versions/node/*/bin/howtocode(NOn); do
+    HOWTOCODE_BIN="$candidate"
+    export PATH="$(dirname "$candidate"):$PATH"
+    break
+  done
+fi
+
+if [[ -z "$HOWTOCODE_BIN" ]]; then
+  echo "[$(timestamp)] ERROR: howtocode command not found (PATH=$PATH)" >> "$LOG_FILE"
+  exit 127
+fi
+
+MAX_ATTEMPTS=3
+RETRY_DELAY=15
+STATUS=1
+UPDATED_THIS_RUN=0
+
+for (( attempt=1; attempt<=MAX_ATTEMPTS; attempt++ )); do
+  echo "[$(timestamp)] Running ($MODE): $HOWTOCODE_BIN checkin${EXTRA_ARGS:+ ${EXTRA_ARGS[*]}} (attempt $attempt/$MAX_ATTEMPTS)" >> "$LOG_FILE"
+  OUTPUT="$("$HOWTOCODE_BIN" checkin "${EXTRA_ARGS[@]}" 2>&1)"
+  STATUS=$?
+  if [[ -n "$OUTPUT" ]]; then
+    echo "$OUTPUT" >> "$LOG_FILE"
+  fi
+  if [[ $STATUS -eq 0 ]]; then
+    if [[ "$MODE" != "status" ]]; then
+      echo "$TODAY" > "$STAMP_FILE"
+    fi
+    echo "[$(timestamp)] SUCCESS (exit 0)" >> "$LOG_FILE"
+    exit 0
+  fi
+  echo "[$(timestamp)] FAILED (exit $STATUS)" >> "$LOG_FILE"
+
+  # Auto-update howtocode CLI once per run if server reports CLI is outdated
+  if [[ $UPDATED_THIS_RUN -eq 0 ]] && echo "$OUTPUT" | grep -qiE "CLI is outdated|needs a newer CLI|no longer supported"; then
+    UPDATED_THIS_RUN=1
+    NPM_BIN="$(dirname "$HOWTOCODE_BIN")/npm"
+    if [[ ! -x "$NPM_BIN" ]]; then
+      NPM_BIN="$(command -v npm 2>/dev/null || true)"
+    fi
+    if [[ -n "$NPM_BIN" ]]; then
+      echo "[$(timestamp)] Outdated CLI detected; auto-updating via $NPM_BIN install -g howtocode@latest" >> "$LOG_FILE"
+      UPDATE_OUT="$("$NPM_BIN" install -g howtocode@latest 2>&1)"
+      UPDATE_STATUS=$?
+      if [[ -n "$UPDATE_OUT" ]]; then
+        echo "$UPDATE_OUT" >> "$LOG_FILE"
+      fi
+      if [[ $UPDATE_STATUS -eq 0 ]]; then
+        NEW_VER="$("$HOWTOCODE_BIN" --version 2>&1 || true)"
+        echo "[$(timestamp)] Auto-update succeeded: $NEW_VER" >> "$LOG_FILE"
+        continue
+      else
+        echo "[$(timestamp)] Auto-update FAILED (exit $UPDATE_STATUS)" >> "$LOG_FILE"
+      fi
+    else
+      echo "[$(timestamp)] Auto-update skipped: npm not found" >> "$LOG_FILE"
+    fi
+  fi
+
+  if (( attempt < MAX_ATTEMPTS )); then
+    sleep "$RETRY_DELAY"
+  fi
+done
+
+exit "$STATUS"
